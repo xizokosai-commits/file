@@ -10,7 +10,7 @@ on:
         description: "Telegram chat ID"
         required: true
       msg_id:
-        description: "Telegram status message ID for live logs"
+        description: "Telegram status message ID"
         required: false
         default: ""
       voice_only:
@@ -42,7 +42,9 @@ jobs:
           import os, sys, requests
           token, chat, msg = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID"), os.getenv("MSG_ID")
           text = sys.argv[1]
-          if not token or not chat: sys.exit(0)
+          if not token or not chat:
+              print("WARNING: TELEGRAM_BOT_TOKEN secret is missing!")
+              sys.exit(0)
           if msg:
               requests.post(f"https://api.telegram.org/bot{token}/editMessageText",
                   data={"chat_id": chat, "message_id": msg, "text": text, "parse_mode": "HTML"}, timeout=15)
@@ -51,13 +53,13 @@ jobs:
                   data={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=15)
           EOF
           pip install -q requests numpy
-          python3 /tmp/tg_log.py "🌐 <b>[4/6]</b> Chrome & FFmpeg သွင်းနေပါသည်..."
+          python3 /tmp/tg_log.py "🌐 <b>[4/6]</b> Chrome & FFmpeg သွင်းနေပါသည်... (<code>10%</code>)"
           wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
           sudo apt-get update -qq && sudo apt-get install -y -qq /tmp/chrome.deb ffmpeg unzip
 
       - name: Unzip & Prepare Project
         run: |
-          python3 /tmp/tg_log.py "📦 <b>[4/6]</b> Project ဖြည်ပြီး SFX + Packages ပြင်ဆင်နေပါသည်..."
+          python3 /tmp/tg_log.py "📦 <b>[4/6]</b> Project ဖြည်ပြီး SFX + Packages သွင်းနေပါသည်... (<code>25%</code>)"
           mkdir -p work
           unzip -q "${ZIP_PATH}" -d work
           if [ ! -f work/package.json ]; then
@@ -73,10 +75,10 @@ jobs:
           fi
           npm install --silent
 
-      - name: Render MP4 with Live Telegram Logs
+      - name: Render MP4 with Live % Progress Bar
         run: |
           python3 - << 'EOF'
-          import os, subprocess, time, requests
+          import os, re, subprocess, time, requests
 
           token, chat, msg = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID"), os.getenv("MSG_ID")
           def tg_edit(text):
@@ -87,6 +89,10 @@ jobs:
               except Exception:
                   pass
 
+          def bar(pct):
+              filled = int(pct // 10)
+              return "█" * filled + "░" * (10 - filled)
+
           cmd = [
               "npx", "remotion", "render", "Story", "out/story_render.mp4",
               "--crf=22", "--concurrency=4",
@@ -96,23 +102,47 @@ jobs:
           if "${{ github.event.inputs.voice_only }}" == "true" and os.path.exists("work/voice-only.json"):
               cmd.append("--props=voice-only.json")
 
-          tg_edit("🎬 <b>[5/6] Video Render စတင်နေပါပြီ...</b>\n• Progress: <code>0%</code>")
-          proc = subprocess.Popen(cmd, cwd="work", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+          tg_edit(f"🎬 <b>[5/6] Video Render စတင်နေပါပြီ...</b>\n[{bar(0)}] <b>0%</b>")
+          proc = subprocess.Popen(cmd, cwd="work", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+          buf = b""
           last_sent = 0
-          last_line = "Starting..."
+          stage = "Rendering"
+          pct = 0
+          detail = "Starting..."
           tail = []
-          for line in proc.stdout:
-              s = line.strip()
-              if not s: continue
-              print(s, flush=True)
-              tail.append(s)
-              tail = tail[-12:]
-              if any(k in s for k in ["Rendered", "Encoded", "Rendering", "Encoding", "%"]):
-                  last_line = s
-              now = time.time()
-              if now - last_sent >= 8:
-                  tg_edit(f"🎬 <b>[5/6] Video Render ထုတ်နေပါသည်...</b>\n<code>{last_line[-120:]}</code>")
-                  last_sent = now
+
+          while True:
+              ch = proc.stdout.read(1)
+              if not ch:
+                  break
+              if ch in (b"\r", b"\n"):
+                  line = buf.decode("utf-8", errors="ignore").strip()
+                  buf = b""
+                  if not line:
+                      continue
+                  print(line, flush=True)
+                  tail.append(line)
+                  tail = tail[-12:]
+                  if "Rendering" in line or "Rendered" in line:
+                      stage = "🎬 Rendering"
+                  elif "Encoding" in line or "Encoded" in line or "Stitching" in line:
+                      stage = "🎞️ Encoding"
+                  m_frac = re.search(r"(\d+)\s*/\s*(\d+)", line)
+                  m_pct = re.search(r"(\d+)%", line)
+                  if m_frac:
+                      cur, tot = int(m_frac.group(1)), int(m_frac.group(2))
+                      if tot > 0:
+                          pct = min(100, int(cur * 100 / tot))
+                          detail = f"{cur}/{tot} frames"
+                  elif m_pct:
+                      pct = min(100, int(m_pct.group(1)))
+                      detail = line[-60:]
+                  now = time.time()
+                  if now - last_sent >= 4:
+                      tg_edit(f"<b>[5/6] {stage}...</b>\n<code>[{bar(pct)}] {pct}%</code>\n• {detail}")
+                      last_sent = now
+              else:
+                  buf += ch
 
           code = proc.wait()
           if code != 0 or not os.path.exists("work/out/story_render.mp4"):
@@ -124,7 +154,7 @@ jobs:
       - name: Send MP4 to Telegram
         run: |
           SIZE=$(du -h work/out/story_render.mp4 | cut -f1)
-          python3 /tmp/tg_log.py "📤 <b>[6/6]</b> Render ပြီးပါပြီ (${SIZE})! Telegram ဆီ ပို့နေပါသည်..."
+          python3 /tmp/tg_log.py "📤 <b>[6/6] Render 100% ပြီးပါပြီ!</b> (${SIZE})\n• Telegram ဆီ MP4 ပို့နေပါသည်..."
           curl -s -F "chat_id=${CHAT_ID}" \
                -F "video=@work/out/story_render.mp4" \
                -F "supports_streaming=true" \
@@ -146,4 +176,4 @@ jobs:
           gh api repos/${{ github.repository }}/actions/caches --jq ".actions_caches[].id" | while read -r cid; do
             gh api -X DELETE repos/${{ github.repository }}/actions/caches/$cid || true
           done
-          python3 /tmp/tg_log.py "✅ <b>အားလုံးပြီးစီးပါပြီ!</b>\n• MP4 ပို့ပြီး + GitHub jobs & Cache များ ရှင်းလင်းပြီးပါပြီ။"
+          python3 /tmp/tg_log.py "✅ <b>100% ပြီးစီးပါပြီ!</b>\n• MP4 ပို့ပြီး + GitHub jobs & Cache များ ရှင်းလင်းပြီးပါပြီ။"
