@@ -1,0 +1,59 @@
+name: Remotion Bot Auto Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path to project zip in repo"
+        required: true
+      chat_id:
+        description: "Telegram chat ID"
+        required: true
+      voice_only:
+        description: "Voice only (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Chrome & FFmpeg
+        run: |
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
+          sudo apt-get update -qq && sudo apt-get install -y -qq /tmp/chrome.deb ffmpeg unzip
+      - name: Unzip Project
+        run: |
+          mkdir -p work
+          unzip -q "${{ github.event.inputs.zip_path }}" -d work
+          if [ ! -f work/package.json ]; then
+            SUB=$(find work -maxdepth 2 -name package.json | head -n 1 | xargs dirname)
+            cp -r "$SUB"/* work/
+          fi
+      - name: Generate SFX
+        run: |
+          cd work && mkdir -p public/sfx
+          if [ "${{ github.event.inputs.voice_only }}" != "true" ] && [ -f "sfx-tools/premium_sfx.py" ]; then
+            if [ -z "$(ls -A public/sfx/*.wav 2>/dev/null)" ]; then
+              pip install -q numpy && python3 sfx-tools/premium_sfx.py public/sfx
+            fi
+          fi
+      - name: Render MP4
+        run: |
+          cd work && npm install --silent && mkdir -p out
+          PROPS=""
+          if [ "${{ github.event.inputs.voice_only }}" == "true" ] && [ -f "voice-only.json" ]; then
+            PROPS="--props=voice-only.json"
+          fi
+          npx remotion render Story out/story_render.mp4 --crf=22 --concurrency=4 --browser-executable=/usr/bin/google-chrome --chrome-mode=chrome-for-testing $PROPS
+      - name: Send MP4 to Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+        run: |
+          SIZE=$(du -h work/out/story_render.mp4 | cut -f1)
+          curl -s -F "chat_id=${CHAT_ID}" -F "video=@work/out/story_render.mp4" -F "supports_streaming=true" -F "caption=✅ 2D Story Video Render ပြီးပါပြီ! (${SIZE})" "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo"
