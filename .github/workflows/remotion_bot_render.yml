@@ -9,51 +9,141 @@ on:
       chat_id:
         description: "Telegram chat ID"
         required: true
+      msg_id:
+        description: "Telegram status message ID for live logs"
+        required: false
+        default: ""
       voice_only:
         description: "Voice only (true/false)"
         required: false
         default: "false"
 
+permissions:
+  contents: write
+  actions: write
+
 jobs:
   render:
     runs-on: ubuntu-latest
+    env:
+      BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      CHAT_ID: ${{ github.event.inputs.chat_id }}
+      MSG_ID: ${{ github.event.inputs.msg_id }}
+      ZIP_PATH: ${{ github.event.inputs.zip_path }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Install Chrome & FFmpeg
+
+      - name: Setup Live Logger & Install Chrome + FFmpeg
         run: |
+          cat << 'EOF' > /tmp/tg_log.py
+          import os, sys, requests
+          token, chat, msg = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID"), os.getenv("MSG_ID")
+          text = sys.argv[1]
+          if not token or not chat: sys.exit(0)
+          if msg:
+              requests.post(f"https://api.telegram.org/bot{token}/editMessageText",
+                  data={"chat_id": chat, "message_id": msg, "text": text, "parse_mode": "HTML"}, timeout=15)
+          else:
+              requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                  data={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=15)
+          EOF
+          pip install -q requests numpy
+          python3 /tmp/tg_log.py "🌐 <b>[4/6]</b> Chrome & FFmpeg သွင်းနေပါသည်..."
           wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
           sudo apt-get update -qq && sudo apt-get install -y -qq /tmp/chrome.deb ffmpeg unzip
-      - name: Unzip Project
+
+      - name: Unzip & Prepare Project
         run: |
+          python3 /tmp/tg_log.py "📦 <b>[4/6]</b> Project ဖြည်ပြီး SFX + Packages ပြင်ဆင်နေပါသည်..."
           mkdir -p work
-          unzip -q "${{ github.event.inputs.zip_path }}" -d work
+          unzip -q "${ZIP_PATH}" -d work
           if [ ! -f work/package.json ]; then
             SUB=$(find work -maxdepth 2 -name package.json | head -n 1 | xargs dirname)
             cp -r "$SUB"/* work/
           fi
-      - name: Generate SFX
-        run: |
-          cd work && mkdir -p public/sfx
+          cd work
+          mkdir -p public/sfx out
           if [ "${{ github.event.inputs.voice_only }}" != "true" ] && [ -f "sfx-tools/premium_sfx.py" ]; then
             if [ -z "$(ls -A public/sfx/*.wav 2>/dev/null)" ]; then
-              pip install -q numpy && python3 sfx-tools/premium_sfx.py public/sfx
+              python3 sfx-tools/premium_sfx.py public/sfx
             fi
           fi
-      - name: Render MP4
+          npm install --silent
+
+      - name: Render MP4 with Live Telegram Logs
         run: |
-          cd work && npm install --silent && mkdir -p out
-          PROPS=""
-          if [ "${{ github.event.inputs.voice_only }}" == "true" ] && [ -f "voice-only.json" ]; then
-            PROPS="--props=voice-only.json"
-          fi
-          npx remotion render Story out/story_render.mp4 --crf=22 --concurrency=4 --browser-executable=/usr/bin/google-chrome --chrome-mode=chrome-for-testing $PROPS
+          python3 - << 'EOF'
+          import os, subprocess, time, requests
+
+          token, chat, msg = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID"), os.getenv("MSG_ID")
+          def tg_edit(text):
+              if not token or not chat or not msg: return
+              try:
+                  requests.post(f"https://api.telegram.org/bot{token}/editMessageText",
+                      data={"chat_id": chat, "message_id": msg, "text": text, "parse_mode": "HTML"}, timeout=10)
+              except Exception:
+                  pass
+
+          cmd = [
+              "npx", "remotion", "render", "Story", "out/story_render.mp4",
+              "--crf=22", "--concurrency=4",
+              "--browser-executable=/usr/bin/google-chrome",
+              "--chrome-mode=chrome-for-testing"
+          ]
+          if "${{ github.event.inputs.voice_only }}" == "true" and os.path.exists("work/voice-only.json"):
+              cmd.append("--props=voice-only.json")
+
+          tg_edit("🎬 <b>[5/6] Video Render စတင်နေပါပြီ...</b>\n• Progress: <code>0%</code>")
+          proc = subprocess.Popen(cmd, cwd="work", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+          last_sent = 0
+          last_line = "Starting..."
+          tail = []
+          for line in proc.stdout:
+              s = line.strip()
+              if not s: continue
+              print(s, flush=True)
+              tail.append(s)
+              tail = tail[-12:]
+              if any(k in s for k in ["Rendered", "Encoded", "Rendering", "Encoding", "%"]):
+                  last_line = s
+              now = time.time()
+              if now - last_sent >= 8:
+                  tg_edit(f"🎬 <b>[5/6] Video Render ထုတ်နေပါသည်...</b>\n<code>{last_line[-120:]}</code>")
+                  last_sent = now
+
+          code = proc.wait()
+          if code != 0 or not os.path.exists("work/out/story_render.mp4"):
+              err = "\n".join(tail)[-600:]
+              tg_edit(f"❌ <b>Render Failed!</b>\n<pre>{err}</pre>")
+              raise SystemExit(1)
+          EOF
+
       - name: Send MP4 to Telegram
-        env:
-          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT_ID: ${{ github.event.inputs.chat_id }}
         run: |
           SIZE=$(du -h work/out/story_render.mp4 | cut -f1)
-          curl -s -F "chat_id=${CHAT_ID}" -F "video=@work/out/story_render.mp4" -F "supports_streaming=true" -F "caption=✅ 2D Story Video Render ပြီးပါပြီ! (${SIZE})" "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo"
+          python3 /tmp/tg_log.py "📤 <b>[6/6]</b> Render ပြီးပါပြီ (${SIZE})! Telegram ဆီ ပို့နေပါသည်..."
+          curl -s -F "chat_id=${CHAT_ID}" \
+               -F "video=@work/out/story_render.mp4" \
+               -F "supports_streaming=true" \
+               -F "caption=✅ 2D Story Video Render ပြီးပါပြီ! (${SIZE})" \
+               "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" > /dev/null
+
+      - name: Auto Cleanup
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f "${ZIP_PATH}" ]; then
+            git rm -f "${ZIP_PATH}"
+            git commit -m "Auto clean ${ZIP_PATH}" || true
+            git push || true
+          fi
+          gh api repos/${{ github.repository }}/actions/caches --jq ".actions_caches[].id" | while read -r cid; do
+            gh api -X DELETE repos/${{ github.repository }}/actions/caches/$cid || true
+          done
+          python3 /tmp/tg_log.py "✅ <b>အားလုံးပြီးစီးပါပြီ!</b>\n• MP4 ပို့ပြီး + GitHub jobs & Cache များ ရှင်းလင်းပြီးပါပြီ။"
